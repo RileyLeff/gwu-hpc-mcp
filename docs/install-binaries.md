@@ -5,9 +5,37 @@ not need Rust or Xcode's command-line tools to install them. Releases are built
 by [dist](https://github.com/axodotdev/cargo-dist) in GitHub Actions; see
 [Cutting a release](#cutting-a-release).
 
+## Install with the installer
+
+macOS, Linux, or WSL:
+
+```sh
+curl --proto '=https' --tlsv1.2 -LsSf https://github.com/RileyLeff/gwu-hpc-mcp/releases/latest/download/gwu-hpc-mcp-installer.sh | sh
+```
+
+Windows PowerShell:
+
+```powershell
+powershell -ExecutionPolicy Bypass -c "irm https://github.com/RileyLeff/gwu-hpc-mcp/releases/latest/download/gwu-hpc-mcp-installer.ps1 | iex"
+```
+
+The installer puts both binaries in `~/.cargo/bin` (`%USERPROFILE%\.cargo\bin` on
+Windows, or `$CARGO_HOME/bin` if you set `CARGO_HOME`) and adds that folder to your
+PATH. Open a new terminal afterwards so the change takes effect, then run
+`ghm --version` to confirm which binary is on your PATH.
+
+- If you previously installed with `cargo install`, the installer replaces that
+  copy in place.
+- Set `GWU_HPC_MCP_NO_MODIFY_PATH=1` to skip editing your shell profile (or, on
+  Windows, your user PATH).
+- On Windows, run `ghm down` and close your agent before reinstalling; Windows
+  cannot replace a running `.exe`.
+- To pin a version, replace `latest/download` in the URL with `download/v1.2.3`,
+  using a tag from the
+  [releases page](https://github.com/RileyLeff/gwu-hpc-mcp/releases).
+
 After installing, continue with the
 [first connection guide](../README.md#first-connection-from-config-to-ghm-up).
-Run `ghm --version` to confirm which binary is on your PATH.
 
 ## What a release contains
 
@@ -39,68 +67,17 @@ ARM runs it through its built-in x64 emulation. If you prefer WSL, install the
 Linux build inside WSL instead; the two installations do not share a
 connection.
 
-## While the repository is private
+## Install one archive by hand
 
-The GitHub repository is private, so its release assets require GitHub
-authentication. The standard one-liner installers download anonymously and
-**will fail with a 404** until the assets are public:
-
-```sh
-# Does NOT work while the repository is private:
-curl --proto '=https' --tlsv1.2 -LsSf https://github.com/RileyLeff/gwu-hpc-mcp/releases/latest/download/gwu-hpc-mcp-installer.sh | sh
-```
-
-Use the [GitHub CLI](https://cli.github.com/) instead. Install it, run
-`gh auth login` with an account that has access to the repository, then use
-one of the options below. Omitting the tag downloads the latest release; pass
-a tag such as `v0.1.3` to pin one.
-
-### Option A: run the installer against downloaded files
-
-This uses the release's own installer, which puts both binaries in
-`~/.cargo/bin` (the same place `cargo install` used) and adds that directory to
-your PATH. In a macOS, Linux, or WSL shell:
-
-```sh
-mkdir -p ~/ghm-download && cd ~/ghm-download
-gh release download --repo RileyLeff/gwu-hpc-mcp --clobber \
-  --pattern 'gwu-hpc-mcp-installer.sh' \
-  --pattern 'gwu-hpc-mcp-*.tar.xz' \
-  --pattern 'sha256.sum'
-GWU_HPC_MCP_DOWNLOAD_URL="file://$PWD" sh ./gwu-hpc-mcp-installer.sh
-```
-
-In Windows PowerShell (install the GitHub CLI with `winget install GitHub.cli`
-first):
-
-```powershell
-New-Item -ItemType Directory -Force "$HOME\ghm-download" | Out-Null
-Set-Location "$HOME\ghm-download"
-gh release download --repo RileyLeff/gwu-hpc-mcp --clobber `
-  --pattern 'gwu-hpc-mcp-installer.ps1' `
-  --pattern 'gwu-hpc-mcp-x86_64-pc-windows-msvc.zip' `
-  --pattern 'sha256.sum'
-$env:GWU_HPC_MCP_DOWNLOAD_URL = ([Uri]$PWD.Path).AbsoluteUri
-powershell -ExecutionPolicy Bypass -File .\gwu-hpc-mcp-installer.ps1
-```
-
-`GWU_HPC_MCP_DOWNLOAD_URL` points the installer at the local files instead of
-GitHub, so it never needs network access to the private repository. Open a new
-terminal afterwards so the PATH change takes effect. If you previously
-installed with `cargo install --path .`, the installer replaces that copy in
-place. Set `GWU_HPC_MCP_NO_MODIFY_PATH=1` to skip editing your shell profile
-(or, on Windows, your user PATH). On Windows, run `ghm down` and close your
-agent before reinstalling; Windows cannot replace a running `.exe`.
-
-### Option B: extract one archive by hand
-
-Replace `TARGET` with your platform from the table above:
+To check the download yourself instead of running the installer, replace `TARGET`
+with your platform from the table above:
 
 ```sh
 TARGET=aarch64-apple-darwin
+BASE=https://github.com/RileyLeff/gwu-hpc-mcp/releases/latest/download
 mkdir -p ~/ghm-download && cd ~/ghm-download
-gh release download --repo RileyLeff/gwu-hpc-mcp --clobber \
-  --pattern "gwu-hpc-mcp-$TARGET.tar.xz*"
+curl --proto '=https' --tlsv1.2 -LfO "$BASE/gwu-hpc-mcp-$TARGET.tar.xz"
+curl --proto '=https' --tlsv1.2 -LfO "$BASE/gwu-hpc-mcp-$TARGET.tar.xz.sha256"
 shasum -a 256 -c "gwu-hpc-mcp-$TARGET.tar.xz.sha256"   # Linux/WSL: sha256sum -c
 tar -xJf "gwu-hpc-mcp-$TARGET.tar.xz"
 mkdir -p ~/.cargo/bin
@@ -117,9 +94,11 @@ On Windows, in PowerShell:
 
 ```powershell
 $zip = 'gwu-hpc-mcp-x86_64-pc-windows-msvc.zip'
+$base = 'https://github.com/RileyLeff/gwu-hpc-mcp/releases/latest/download'
 New-Item -ItemType Directory -Force "$HOME\ghm-download" | Out-Null
 Set-Location "$HOME\ghm-download"
-gh release download --repo RileyLeff/gwu-hpc-mcp --clobber --pattern "$zip*"
+Invoke-WebRequest "$base/$zip" -OutFile $zip
+Invoke-WebRequest "$base/$zip.sha256" -OutFile "$zip.sha256"
 $expected = (Get-Content "$zip.sha256").Split(' ')[0]
 if ((Get-FileHash $zip).Hash -ne $expected) { throw 'checksum mismatch' }
 Expand-Archive -Force $zip extracted
@@ -135,63 +114,13 @@ if (($path -split ';') -notcontains $bin) {
 This checks the archive, installs both `.exe` files in `%USERPROFILE%\.cargo\bin`,
 and adds that folder to your user PATH. Open a new terminal afterwards.
 
-### Making the binaries public
-
-Two ways to let people install without GitHub access to the source:
-
-1. **Make this repository public.** The one-liner installers above,
-   `cargo binstall`, and a Homebrew tap then work with no extra setup.
-2. **Publish releases to a separate public repository** while the source stays
-   private. Create a public repository (for example
-   `RileyLeff/gwu-hpc-mcp-releases`), add a fine-grained token with
-   *Contents: read and write* on it as a `GH_RELEASES_TOKEN` secret in this
-   repository, then add to `dist-workspace.toml`:
-
-   ```toml
-   [dist]
-   github-releases-repo = "RileyLeff/gwu-hpc-mcp-releases"
-   ```
-
-   Run `dist init` to regenerate the workflow. The installers then download
-   from the public repository. Anyone can download the binaries, so only do
-   this if distributing them openly is acceptable.
-
-The installer also reads `GWU_HPC_MCP_GITHUB_TOKEN` and sends it as a bearer
-token. This has not been tested against private-repository release URLs; use
-the `gh` options above rather than relying on it.
-
-## Once releases are public
-
-macOS, Linux, or WSL:
-
-```sh
-curl --proto '=https' --tlsv1.2 -LsSf https://github.com/RileyLeff/gwu-hpc-mcp/releases/latest/download/gwu-hpc-mcp-installer.sh | sh
-```
-
-Windows PowerShell:
-
-```powershell
-powershell -ExecutionPolicy Bypass -c "irm https://github.com/RileyLeff/gwu-hpc-mcp/releases/latest/download/gwu-hpc-mcp-installer.ps1 | iex"
-```
-
-Rust users can also skip compiling with
-[cargo-binstall](https://github.com/cargo-bins/cargo-binstall). The crate is
-not on crates.io, so point it at the repository:
-
-```sh
-cargo binstall --git https://github.com/RileyLeff/gwu-hpc-mcp gwu-hpc-mcp
-```
-
-The binstall metadata in `Cargo.toml` maps each target to its release archive.
-
 ## macOS Gatekeeper
 
 The macOS binaries are not signed with an Apple Developer ID or notarized.
 Whether Gatekeeper objects depends on how you download them:
 
-- **Terminal downloads are fine.** The `curl` installer, `gh release
-  download`, and `tar` in Terminal do not add the quarantine attribute, so the
-  binaries run without a prompt.
+- **Terminal downloads are fine.** `curl` and `tar` in Terminal do not add the
+  quarantine attribute, so the binaries run without a prompt.
 - **Browser downloads are blocked.** Safari and Chrome mark downloads as
   quarantined, and macOS then refuses to run `ghm` ("Apple could not verify
   ..."). Clear the attribute after extracting:
@@ -235,8 +164,7 @@ Microsoft's current eligibility and pricing first. To enable it:
    certificate-profile-name = "YOUR_CERTIFICATE_PROFILE"
    ```
 
-Until then, prefer the PowerShell installer or `gh release download` over a
-browser download.
+Until then, prefer the PowerShell installer over a browser download.
 
 ## Cutting a release
 
@@ -270,24 +198,9 @@ The workflow builds every target, then creates a GitHub Release with the
 archives, checksums, and installers. A version with a suffix such as
 `v0.2.0-rc.1` is published as a prerelease. Pull requests run only `dist plan`.
 
-Notes for the private repository:
-
-- Actions minutes on macOS runners are billed at a higher rate than Linux, and
-  each release runs two macOS jobs.
-- The aarch64 Linux build runs on GitHub's `ubuntu-22.04-arm` runner. If that
-  job cannot get a runner on this repository, cross-compile it from an x86_64
-  runner instead by adding the following to `dist-workspace.toml` and running
-  `dist init`:
-
-  ```toml
-  [dist.github-custom-runners]
-  aarch64-unknown-linux-musl = "ubuntu-22.04"
-  ```
-
 ### Homebrew (not enabled)
 
 `dist-workspace.toml` contains a commented-out Homebrew tap configuration.
 Enabling it needs a public tap repository (for example
-`RileyLeff/homebrew-tap`), a `HOMEBREW_TAP_TOKEN` secret with write access to
-it, and publicly downloadable release assets. Then users could run
-`brew install RileyLeff/tap/gwu-hpc-mcp`.
+`RileyLeff/homebrew-tap`) and a `HOMEBREW_TAP_TOKEN` secret with write access to
+it. Then users could run `brew install RileyLeff/tap/gwu-hpc-mcp`.

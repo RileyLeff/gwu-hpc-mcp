@@ -36,8 +36,6 @@ install-updater = false
 #   1. Create a public repo such as RileyLeff/homebrew-tap.
 #   2. Add a HOMEBREW_TAP_TOKEN secret with write access to it.
 #   3. Add "homebrew" to `installers` above, uncomment below, run `dist init`.
-# The formula downloads release assets anonymously, so it only works once the
-# release assets are public (see docs/install-binaries.md).
 # tap = "RileyLeff/homebrew-tap"
 # publish-jobs = ["homebrew"]
 # formula = "gwu-hpc-mcp"
