@@ -4,7 +4,96 @@ Let your AI assistant use GWU Pegasus through your own authenticated cluster
 connection. You complete 2FA in your terminal; the agent never needs your password
 or verification code. `ghm` is the short name for `gwu-hpc-mcp`.
 
-## Before you start
+## Install
+
+Pick whichever of these suits you.
+
+### 1. Point your agent at this URL
+
+Paste this into Claude Code, Codex, or another agent that can run commands on
+your computer:
+
+```text
+Set up gwu-hpc-mcp for me by following https://raw.githubusercontent.com/RileyLeff/gwu-hpc-mcp/main/docs/agent-setup.md
+```
+
+The agent installs `ghm`, asks for your NetID and scratch directory, and registers
+the MCP server. You still connect to VPN and run `ghm up` yourself, so your
+password and 2FA stay in your own terminal. That is the whole setup; the rest of
+this README is reference.
+
+### 2. Build from source
+
+Install the [Rust toolchain](https://rust-lang.org/tools/install/) (1.89 or newer;
+`rustup update stable` updates an existing install) and the build tools for your
+platform:
+
+- **macOS:** `xcode-select --install`
+- **Ubuntu/Debian:** `sudo apt install build-essential`
+- **Fedora:** `sudo dnf install gcc make`
+- **Windows:** accept the `rustup-init.exe` offer to install the Visual Studio C++
+  Build Tools, then open a new PowerShell window.
+
+Then build and install it:
+
+```sh
+cargo install --git https://github.com/RileyLeff/gwu-hpc-mcp --locked
+ghm --version
+```
+
+This builds the latest `main`. To build a specific release, add a tag from the
+[releases page](https://github.com/RileyLeff/gwu-hpc-mcp/releases), such as
+`--tag v1.2.3`. From a local checkout, use `cargo install --path . --locked`.
+
+### 3. Install a prebuilt binary
+
+This needs no Rust or build tools. On macOS, Linux, or WSL:
+
+```sh
+curl --proto '=https' --tlsv1.2 -LsSf https://github.com/RileyLeff/gwu-hpc-mcp/releases/latest/download/gwu-hpc-mcp-installer.sh | sh
+```
+
+In Windows PowerShell:
+
+```powershell
+powershell -ExecutionPolicy Bypass -c "irm https://github.com/RileyLeff/gwu-hpc-mcp/releases/latest/download/gwu-hpc-mcp-installer.ps1 | iex"
+```
+
+Open a new terminal afterwards so `ghm` is on your PATH.
+[docs/install-binaries.md](docs/install-binaries.md) covers manual downloads,
+checksums, pinned versions, and operating system security prompts.
+
+### After options 2 and 3
+
+Both options put `ghm` and `gwu-hpc-mcp` in `~/.cargo/bin`
+(`%USERPROFILE%\.cargo\bin` on Windows). If your terminal cannot find them, run
+`. "$HOME/.cargo/env"` or reopen the terminal. A GUI agent may need the absolute
+executable path even when your terminal can find `ghm`.
+
+Then continue with [Requirements](#requirements),
+[First connection](#first-connection-from-config-to-ghm-up), and
+[Connect your agent](#connect-your-agent).
+
+### Using WSL instead of native Windows
+
+ghm runs natively on Windows, so WSL is optional. To use it anyway, follow
+[Microsoft's WSL installation guide](https://learn.microsoft.com/en-us/windows/wsl/install)
+in an administrator PowerShell window:
+
+```powershell
+wsl --install -d Ubuntu
+```
+
+Restart if prompted, open Ubuntu, and finish creating your Linux user. Then follow
+the Linux instructions **inside Ubuntu**. Keep the install, config, SSH socket, and
+`ghm up` in the same WSL distribution and Linux user account. Native Windows and
+WSL home directories and SSH sockets are not interchangeable.
+
+Connect GW VPN on Windows and verify that Pegasus is reachable from WSL. If
+Windows can reach it but WSL cannot, resolve the WSL/VPN networking issue before
+troubleshooting MCP. Do not disable VPN or authentication to work around it.
+
+## Requirements
 
 - You need a GW Pegasus account and your GW NetID (which may differ from your
   computer username).
@@ -12,103 +101,13 @@ or verification code. `ghm` is the short name for `gwu-hpc-mcp`.
   and keep it connected. Losing VPN interrupts cluster access and can drop the
   SSH connection.** Reconnect VPN and reauthenticate if necessary.
 - You need an MCP-capable agent/client that can launch a local stdio server.
-- macOS, Linux, and Windows are supported. On Windows, ghm runs natively with
-  its built-in SSH client (no WSL needed); WSL also works.
+- macOS, Linux, and Windows are supported. macOS and Linux use your system's
+  OpenSSH client, which ships with macOS; on Linux, install `openssh-client`
+  (Ubuntu/Debian) or `openssh-clients` (Fedora) if it is missing. Windows needs no
+  SSH client, because ghm includes its own: Windows OpenSSH cannot share one
+  authenticated connection between processes.
 - The cluster needs Bash, tmux, and GNU `timeout`. These were available in the
   live Pegasus smoke tests. They do not need to be installed locally.
-
-## Install on your computer
-
-The GitHub repository is private at this writing: request repository access
-from the maintainer or obtain a source archive containing these updated files.
-
-**Fastest:** install a prebuilt release for macOS, Linux, or Windows by
-following [docs/install-binaries.md](docs/install-binaries.md); no Rust or
-build tools are needed. Then skip to
-[First connection](#first-connection-from-config-to-ghm-up). To build from
-source instead, follow the steps for your platform below.
-
-### macOS
-
-In Terminal, install Apple's command-line build tools if not already installed:
-
-```sh
-xcode-select --install
-```
-
-Finish the installer, then install current stable Rust using the
-[official Rust installer](https://rust-lang.org/tools/install/):
-
-```sh
-curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh
-. "$HOME/.cargo/env"
-```
-
-OpenSSH ships with macOS. Continue to **Build and install** below.
-
-### Linux
-
-On Ubuntu/Debian, install the build tools and SSH client:
-
-```sh
-sudo apt update
-sudo apt install build-essential curl git openssh-client
-```
-
-On Fedora use `sudo dnf install gcc make curl git openssh-clients`; on other
-Linux distributions install the equivalent packages. Install current stable
-Rust using the two Rust installer commands above. Then continue below.
-
-### Windows (native)
-
-ghm includes its own SSH client on Windows, because Windows OpenSSH cannot share
-one authenticated connection between processes. Nothing besides Rust is needed.
-
-Install current stable Rust with `rustup-init.exe` from the
-[official Rust installer](https://rust-lang.org/tools/install/). Accept its
-offer to install the Visual Studio C++ Build Tools (Rust needs them to link
-programs on Windows). Open a new PowerShell window and continue to **Build and
-install** below. Run every `ghm` command in this guide from PowerShell or
-Windows Terminal; the config lives in `%USERPROFILE%\.gwu-hpc-mcp\config.toml`.
-
-### Windows (WSL)
-
-As an alternative to native Windows, in an administrator PowerShell window, follow
-[Microsoft's WSL installation guide](https://learn.microsoft.com/en-us/windows/wsl/install):
-
-```powershell
-wsl --install -d Ubuntu
-```
-
-Restart if prompted, open Ubuntu, and finish creating your Linux user. Run the
-Linux instructions above **inside Ubuntu**. Keep the repository, config, SSH
-socket, and `ghm up` in the same WSL distribution and Linux user account. Native
-Windows and WSL home directories and SSH sockets are not interchangeable.
-
-Connect GW VPN on Windows and verify that Pegasus is reachable from WSL. If
-Windows can reach it but WSL cannot, resolve the WSL/VPN networking issue before
-troubleshooting MCP. Do not disable VPN or authentication to work around it.
-
-### Build and install
-
-Once you have access to the repository:
-
-```sh
-git clone https://github.com/RileyLeff/gwu-hpc-mcp.git
-cd gwu-hpc-mcp
-cargo install --path . --locked
-ghm --version
-```
-
-If you received a source archive, extract it and run `cargo install --path .
---locked` from the folder containing `Cargo.toml` instead of cloning. Use a
-current stable Rust toolchain; the source requires Rust 1.88 or newer. If Rust
-is already installed, `rustup update stable` updates it.
-
-Both `ghm` and `gwu-hpc-mcp` are installed in `~/.cargo/bin`
-(`%USERPROFILE%\.cargo\bin` on Windows). If your terminal cannot find them, run
-`. "$HOME/.cargo/env"` or reopen the terminal. A GUI agent
-may need the absolute executable path even when your terminal can find `ghm`.
 
 ## First connection: from config to ghm up
 
@@ -129,7 +128,9 @@ that `ghm status` says `running` and `ghm test` prints a cluster hostname and ex
 successfully. A first SSH connection may ask you to verify the host fingerprint;
 use GW's trusted guidance rather than disabling host-key checking.
 
-On Windows, `ghm up` asks for your password and Duo response, then hands the
+On Windows, run every `ghm` command in this guide from PowerShell or Windows
+Terminal; the config lives in `%USERPROFILE%\.gwu-hpc-mcp\config.toml`. `ghm up`
+asks for your password and Duo response, then hands the
 connection to a small background `ghm` process and returns. The connection
 stays up after you close the terminal, until `ghm down`, a network drop, or
 sign-out. `ghm up --foreground` instead keeps it in that terminal until Ctrl-C.

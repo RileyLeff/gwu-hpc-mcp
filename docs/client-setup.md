@@ -119,14 +119,10 @@ args = ["--distribution", "Ubuntu", "--user", "YOUR_WSL_USER", "--exec", "/home/
 These WSL launch recipes have not been tested on a Windows host here. For
 clients already running inside WSL, use the ordinary Linux commands above.
 
-## Instructions you can give an agent doing setup
+## Having an agent do the setup
 
-> Read this repository's README and docs/agent-connection.md. Install ghm locally
-> and configure my verified scratch directory and NetID. Register gwu_hpc in my
-> chosen client's user configuration using docs/client-setup.md, preserving other
-> entries. Have me connect GW VPN and run ghm up in my own terminal for 2FA; never
-> ask me to paste a code or attempt authentication for me. Verify the registered
-> command and explain whether I need to reconnect MCP or restart the client.
+An agent can install ghm and register it for you. See
+[Point your agent at this URL](../README.md#1-point-your-agent-at-this-url).
 
 ## Acceptance checks after registration
 
