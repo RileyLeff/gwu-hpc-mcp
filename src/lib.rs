@@ -60,6 +60,8 @@ enum Command {
     Test,
     /// Run diagnostics against the current configuration
     Doctor,
+    /// Update ghm to the latest release (or a specific tag with --version)
+    Update(UpdateArgs),
     /// Configuration helpers
     #[command(subcommand)]
     Config(ConfigCommand),
@@ -74,6 +76,13 @@ struct UpArgs {
     /// of a background process (close it with Ctrl-C)
     #[arg(long)]
     foreground: bool,
+}
+
+#[derive(Args, Debug, Clone)]
+struct UpdateArgs {
+    /// Release tag to install (e.g. v0.1.5); omit for the latest release
+    #[arg(long)]
+    version: Option<String>,
 }
 
 #[derive(Subcommand, Clone)]
@@ -117,6 +126,10 @@ pub async fn async_main() -> AppResult<()> {
         config_init(args.clone())?;
         return Ok(());
     }
+    if let Command::Update(args) = &command {
+        cmd_update(args).await?;
+        return Ok(());
+    }
 
     let config_path = resolve_config_path(cli.config)?;
     let config = ConfigManager::from_path(config_path.clone())?;
@@ -133,7 +146,7 @@ pub async fn async_main() -> AppResult<()> {
         Command::Status => cmd_status(&config, &remote_user, cli.cluster.as_deref()).await,
         Command::Test => cmd_test(&config, &remote_user, cli.cluster.as_deref()).await,
         Command::Doctor => cmd_doctor(&config, &remote_user, cli.cluster.as_deref()).await,
-        Command::Config(ConfigCommand::Init(_)) => unreachable!(),
+        Command::Update(_) | Command::Config(ConfigCommand::Init(_)) => unreachable!(),
     }
 }
 
@@ -212,13 +225,27 @@ async fn cmd_up(
             "--foreground applies to the built-in SSH client (ssh.backend = \"builtin\")".into(),
         ));
     }
+    if ssh::check_master(&context).await? == MasterState::Running {
+        println!(
+            "ControlMaster is already running for {} (socket: {}). If you changed networks or it is unresponsive, run `ghm down` then `ghm up`.",
+            cluster.display_name(),
+            endpoint
+        );
+        return Ok(());
+    }
     println!(
         "Starting ControlMaster for {} (socket: {})",
         cluster.display_name(),
         endpoint
     );
-    ssh::spawn_master_interactive(&context).await?;
-    println!("ControlMaster is now active.");
+    match ssh::spawn_master_interactive(&context).await? {
+        ssh::SpawnOutcome::Started => println!("ControlMaster is now active."),
+        ssh::SpawnOutcome::AlreadyRunning => println!(
+            "ControlMaster is already running for {} (socket: {}). If you changed networks or it is unresponsive, run `ghm down` then `ghm up`.",
+            cluster.display_name(),
+            endpoint
+        ),
+    }
     Ok(())
 }
 
@@ -409,6 +436,96 @@ async fn ensure_master(context: &SshContext, remote_user: &str) -> AppResult<()>
     }
 }
 
+const RELEASES_BASE_URL: &str = "https://github.com/RileyLeff/gwu-hpc-mcp/releases";
+
+fn installer_url(version: Option<&str>, script_name: &str) -> AppResult<String> {
+    match version {
+        None => Ok(format!("{RELEASES_BASE_URL}/latest/download/{script_name}")),
+        Some(raw) => {
+            let trimmed = raw.trim();
+            if trimmed.is_empty()
+                || !trimmed
+                    .chars()
+                    .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_'))
+            {
+                return Err(AppError::InvalidInput(format!(
+                    "Invalid release tag '{raw}'; expected a tag like v0.1.5"
+                )));
+            }
+            let tag = if trimmed.starts_with('v') {
+                trimmed.to_string()
+            } else {
+                format!("v{trimmed}")
+            };
+            Ok(format!("{RELEASES_BASE_URL}/download/{tag}/{script_name}"))
+        }
+    }
+}
+
+async fn cmd_update(args: &UpdateArgs) -> AppResult<()> {
+    #[cfg(windows)]
+    {
+        let url = installer_url(args.version.as_deref(), "gwu-hpc-mcp-installer.ps1")?;
+        println!(
+            "Windows cannot replace ghm.exe while it is running.\n\
+             Run `ghm down`, close any AI client using ghm, and then run in PowerShell:\n\n\
+             powershell -ExecutionPolicy Bypass -c \"irm {url} | iex\""
+        );
+        return Ok(());
+    }
+
+    #[cfg(unix)]
+    {
+        use std::process::Stdio;
+        use tokio::io::AsyncWriteExt;
+
+        let url = installer_url(args.version.as_deref(), "gwu-hpc-mcp-installer.sh")?;
+        println!("Current version: {}", env!("CARGO_PKG_VERSION"));
+        println!("Downloading installer from {url} ...");
+
+        let output = tokio::process::Command::new("curl")
+            .args(["--proto", "=https", "--tlsv1.2", "-fsSL", &url])
+            .output()
+            .await
+            .map_err(|e| AppError::Io(format!("Failed to run curl: {e}")))?;
+        if !output.status.success() {
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            return Err(AppError::Io(format!(
+                "Failed to download installer ({}): {}",
+                output.status,
+                stderr.trim()
+            )));
+        }
+
+        let mut sh = tokio::process::Command::new("sh")
+            .env("GWU_HPC_MCP_NO_MODIFY_PATH", "1")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::inherit())
+            .stderr(Stdio::inherit())
+            .spawn()
+            .map_err(|e| AppError::Io(format!("Failed to run sh: {e}")))?;
+        if let Some(mut stdin) = sh.stdin.take() {
+            stdin
+                .write_all(&output.stdout)
+                .await
+                .map_err(|e| AppError::Io(format!("Failed to pipe installer to sh: {e}")))?;
+        }
+        let status = sh
+            .wait()
+            .await
+            .map_err(|e| AppError::Io(format!("Failed waiting for installer: {e}")))?;
+        if !status.success() {
+            return Err(AppError::Io(format!(
+                "Installer exited with status {status}"
+            )));
+        }
+        println!(
+            "Update complete. Your config and MCP registrations were preserved; reload your agent's MCP server to pick up the new binary."
+        );
+        Ok(())
+    }
+}
+
 fn config_init(args: ConfigInitArgs) -> AppResult<()> {
     let output = args.output.unwrap_or_else(default_config_path);
     let expanded = expand_path(
@@ -496,6 +613,26 @@ mod generation_tests {
                 .default_partition
                 .as_deref(),
             Some("cpu")
+        );
+    }
+
+    #[test]
+    fn installer_url_formats_latest_and_validates_tags() {
+        assert_eq!(
+            super::installer_url(None, "gwu-hpc-mcp-installer.sh").unwrap(),
+            "https://github.com/RileyLeff/gwu-hpc-mcp/releases/latest/download/gwu-hpc-mcp-installer.sh"
+        );
+        assert_eq!(
+            super::installer_url(Some("0.1.5"), "gwu-hpc-mcp-installer.sh").unwrap(),
+            "https://github.com/RileyLeff/gwu-hpc-mcp/releases/download/v0.1.5/gwu-hpc-mcp-installer.sh"
+        );
+        assert_eq!(
+            super::installer_url(Some("v0.1.5"), "gwu-hpc-mcp-installer.ps1").unwrap(),
+            "https://github.com/RileyLeff/gwu-hpc-mcp/releases/download/v0.1.5/gwu-hpc-mcp-installer.ps1"
+        );
+        assert!(super::installer_url(Some("../bad"), "gwu-hpc-mcp-installer.sh").is_err());
+        assert!(
+            super::installer_url(Some("v0.1.5; rm -rf /"), "gwu-hpc-mcp-installer.sh").is_err()
         );
     }
 }

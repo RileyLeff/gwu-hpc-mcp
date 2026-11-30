@@ -74,6 +74,35 @@ Then continue with [Requirements](#requirements),
 [First connection](#first-connection-from-config-to-ghm-up), and
 [Connect your agent](#connect-your-agent).
 
+## Update
+
+Updating replaces the `ghm` and `gwu-hpc-mcp` binaries in `~/.cargo/bin` and
+keeps your `~/.gwu-hpc-mcp/config.toml` and MCP client registrations intact.
+
+- **macOS, Linux, or WSL (ghm 0.1.5+):**
+
+  ```sh
+  ghm update
+  ```
+
+- **macOS, Linux, or WSL (any version):**
+
+  ```sh
+  curl --proto '=https' --tlsv1.2 -LsSf https://github.com/RileyLeff/gwu-hpc-mcp/releases/latest/download/gwu-hpc-mcp-installer.sh | sh
+  ```
+
+- **Windows PowerShell:** run `ghm down` and close any AI agent using `ghm`
+  first (Windows cannot overwrite a running `.exe`), then run:
+
+  ```powershell
+  powershell -ExecutionPolicy Bypass -c "irm https://github.com/RileyLeff/gwu-hpc-mcp/releases/latest/download/gwu-hpc-mcp-installer.ps1 | iex"
+  ```
+
+- **From source:** `cargo install --git https://github.com/RileyLeff/gwu-hpc-mcp --locked`
+
+After updating, check `ghm --version` and reload/restart your AI client's MCP
+server so it launches the new binary.
+
 ### Using WSL instead of native Windows
 
 ghm runs natively on Windows, so WSL is optional. To use it anyway, follow

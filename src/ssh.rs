@@ -1,14 +1,15 @@
 use std::{
     collections::HashMap,
     fs,
-    path::PathBuf,
+    io::ErrorKind,
+    path::{Path, PathBuf},
     process::Stdio,
     sync::Arc,
     time::{Duration, Instant},
 };
 
 #[cfg(unix)]
-use std::os::unix::fs::PermissionsExt;
+use std::os::unix::fs::{FileTypeExt, PermissionsExt};
 
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
@@ -76,6 +77,12 @@ pub enum MasterState {
     Stale,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SpawnOutcome {
+    Started,
+    AlreadyRunning,
+}
+
 pub async fn check_master(context: &SshContext) -> AppResult<MasterState> {
     if context.backend() == SshBackend::Builtin {
         return broker::check(context).await;
@@ -94,7 +101,8 @@ pub async fn check_master(context: &SshContext) -> AppResult<MasterState> {
         .arg("-p")
         .arg(context.cluster.port.to_string())
         .arg(join_user_host(&context.user, &context.cluster.host))
-        .stdout(Stdio::null());
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
     let status = cmd
         .status()
         .await
@@ -103,6 +111,34 @@ pub async fn check_master(context: &SshContext) -> AppResult<MasterState> {
         Ok(MasterState::Running)
     } else {
         Ok(MasterState::Stale)
+    }
+}
+
+fn remove_stale_socket(control_path: &Path) -> AppResult<()> {
+    let _metadata = match fs::symlink_metadata(control_path) {
+        Ok(meta) => meta,
+        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(()),
+        Err(e) => {
+            return Err(AppError::Io(format!(
+                "failed to inspect ControlPath {}: {e}",
+                control_path.display()
+            )));
+        }
+    };
+    #[cfg(unix)]
+    if !_metadata.file_type().is_socket() {
+        return Err(AppError::Io(format!(
+            "refusing to remove non-socket ControlPath {}",
+            control_path.display()
+        )));
+    }
+    match fs::remove_file(control_path) {
+        Ok(()) => Ok(()),
+        Err(e) if e.kind() == ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(AppError::Io(format!(
+            "failed to remove stale ControlPath {}: {e}",
+            control_path.display()
+        ))),
     }
 }
 
@@ -130,7 +166,7 @@ pub async fn shutdown_master(context: &SshContext) -> AppResult<()> {
         .await
         .map_err(|e| AppError::SshSpawn(format!("ssh -O exit failed: {e}")))?;
     if status.success() {
-        if let Err(e) = fs::remove_file(&control_path) {
+        if let Err(e) = remove_stale_socket(&control_path) {
             warn!(
                 ?control_path,
                 "failed to remove ControlPath after exit: {e}"
@@ -138,14 +174,23 @@ pub async fn shutdown_master(context: &SshContext) -> AppResult<()> {
         }
         Ok(())
     } else {
-        Err(AppError::SshSpawn(format!(
-            "ssh -O exit returned status {status}"
-        )))
+        match check_master(context).await? {
+            MasterState::Missing => Ok(()),
+            MasterState::Stale => remove_stale_socket(&control_path),
+            MasterState::Running => Err(AppError::SshSpawn(format!(
+                "ssh -O exit returned status {status}"
+            ))),
+        }
     }
 }
 
-pub async fn spawn_master_interactive(context: &SshContext) -> AppResult<()> {
+pub async fn spawn_master_interactive(context: &SshContext) -> AppResult<SpawnOutcome> {
     let control_path = context.control_path()?;
+    match check_master(context).await? {
+        MasterState::Running => return Ok(SpawnOutcome::AlreadyRunning),
+        MasterState::Stale => remove_stale_socket(&control_path)?,
+        MasterState::Missing => {}
+    }
     if let Some(parent) = control_path.parent() {
         fs::create_dir_all(parent).map_err(|e| {
             AppError::Io(format!(
@@ -182,6 +227,8 @@ pub async fn spawn_master_interactive(context: &SshContext) -> AppResult<()> {
             control_path.as_path().to_str().unwrap_or_default()
         ))
         .arg("-o")
+        .arg("ConnectTimeout=10")
+        .arg("-o")
         .arg(format!(
             "ServerAliveInterval={}",
             context.cluster.ssh.server_alive_interval
@@ -204,7 +251,7 @@ pub async fn spawn_master_interactive(context: &SshContext) -> AppResult<()> {
         .await
         .map_err(|e| AppError::SshSpawn(format!("failed to start ControlMaster: {e}")))?;
     if status.success() {
-        Ok(())
+        Ok(SpawnOutcome::Started)
     } else {
         Err(AppError::SshSpawn(format!(
             "ControlMaster exited with status {status}"
@@ -390,6 +437,9 @@ fn start_openssh(
     input: Option<Vec<u8>>,
 ) -> AppResult<Running> {
     let control_path = context.control_path()?;
+    if !control_path.exists() {
+        return Err(AppError::MasterDown);
+    }
     let mut ssh_cmd = Command::new(context.ssh_binary());
     ssh_cmd
         .arg("-S")
@@ -402,6 +452,14 @@ fn start_openssh(
         .arg("ConnectTimeout=10")
         .arg("-p")
         .arg(context.cluster.port.to_string());
+    // Prevent OpenSSH from falling back to a direct TCP/auth connection if the
+    // ControlMaster dies between check_master and muxclient() connecting.
+    #[cfg(unix)]
+    ssh_cmd
+        .arg("-o")
+        .arg("ProxyJump=none")
+        .arg("-o")
+        .arg("ProxyCommand=false");
     if req.pty {
         ssh_cmd.arg("-tt");
     } else {
@@ -603,6 +661,60 @@ fn spawn_stream_pump(
 #[cfg(all(test, unix))]
 mod tests {
     use super::*;
+    use crate::config::{
+        Cluster, ClusterAccess, ClusterFilesystems, ClusterPolicy, ClusterPrompts, ClusterSsh,
+    };
+    use std::os::unix::net::UnixListener;
+    use uuid::Uuid;
+
+    struct TempDir(PathBuf);
+
+    impl TempDir {
+        fn new(prefix: &str) -> Self {
+            let id = Uuid::new_v4().simple().to_string();
+            // Short path under /tmp so Unix domain socket paths fit macOS's 104-byte limit.
+            let dir = PathBuf::from("/tmp").join(format!("ghm-{prefix}-{}", &id[..8]));
+            fs::create_dir_all(&dir).unwrap();
+            Self(dir)
+        }
+    }
+
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn make_context(control_path: &Path, ssh_binary: &str) -> SshContext {
+        let cluster = Arc::new(Cluster {
+            id: "test".into(),
+            display_name: Some("Test".into()),
+            host: "127.0.0.1".into(),
+            port: 1,
+            ssh: ClusterSsh {
+                control_path: control_path.display().to_string(),
+                ssh_binary: ssh_binary.into(),
+                backend: SshBackend::Openssh,
+                ..ClusterSsh::default()
+            },
+            access: ClusterAccess::default(),
+            filesystems: ClusterFilesystems::default(),
+            slurm: None,
+            prompts: ClusterPrompts::default(),
+            policy: ClusterPolicy::default(),
+        });
+        SshContext::new(cluster, "alice".into())
+    }
+
+    fn write_script(dir: &Path, name: &str, body: &str) -> PathBuf {
+        let path = dir.join(name);
+        fs::write(&path, body).unwrap();
+        let mut perms = fs::metadata(&path).unwrap().permissions();
+        perms.set_mode(0o700);
+        fs::set_permissions(&path, perms).unwrap();
+        path
+    }
+
     #[test]
     fn failed_cwd_stops_entire_multistatement_command() {
         let req = ExecRequest {
@@ -620,5 +732,147 @@ mod tests {
             .unwrap();
         assert!(!result.status.success());
         assert!(result.stdout.is_empty());
+    }
+
+    #[tokio::test]
+    async fn shutdown_master_removes_stale_socket() {
+        let tmp = TempDir::new("stale-down");
+        let sock = tmp.0.join("cm.sock");
+        let listener = UnixListener::bind(&sock).unwrap();
+        drop(listener);
+        assert!(sock.exists());
+
+        let ctx = make_context(&sock, "ssh");
+        assert_eq!(check_master(&ctx).await.unwrap(), MasterState::Stale);
+
+        shutdown_master(&ctx).await.unwrap();
+        assert!(!sock.exists());
+        assert_eq!(check_master(&ctx).await.unwrap(), MasterState::Missing);
+    }
+
+    #[tokio::test]
+    async fn shutdown_master_refuses_to_remove_non_socket_file() {
+        let tmp = TempDir::new("nonsock");
+        let regular = tmp.0.join("not-a-socket");
+        fs::write(&regular, b"keep me").unwrap();
+
+        let ctx = make_context(&regular, "ssh");
+        let err = shutdown_master(&ctx).await.unwrap_err();
+        assert!(err.to_string().contains("non-socket"), "{err}");
+        assert!(regular.exists());
+    }
+
+    #[tokio::test]
+    async fn spawn_master_cleans_stale_socket_and_sets_connect_timeout() {
+        let tmp = TempDir::new("spawn-stale");
+        let sock = tmp.0.join("cm.sock");
+        let listener = UnixListener::bind(&sock).unwrap();
+        drop(listener);
+        let args_log = tmp.0.join("args.txt");
+        let fake_ssh = write_script(
+            &tmp.0,
+            "fake-ssh",
+            &format!(
+                "#!/bin/sh\n\
+                 for a in \"$@\"; do\n\
+                   if [ \"$a\" = \"check\" ]; then exit 255; fi\n\
+                 done\n\
+                 if [ -e '{}' ]; then echo 'stale socket still exists' >&2; exit 2; fi\n\
+                 printf '%s\\n' \"$@\" > '{}'\n\
+                 exit 0\n",
+                sock.display(),
+                args_log.display()
+            ),
+        );
+
+        let ctx = make_context(&sock, fake_ssh.to_str().unwrap());
+        let outcome = spawn_master_interactive(&ctx).await.unwrap();
+        assert_eq!(outcome, SpawnOutcome::Started);
+        let logged = fs::read_to_string(&args_log).unwrap();
+        assert!(
+            logged.lines().any(|l| l == "ConnectTimeout=10"),
+            "expected ConnectTimeout=10 in ssh args:\n{logged}"
+        );
+    }
+
+    #[tokio::test]
+    async fn spawn_master_returns_already_running_without_respawning() {
+        let tmp = TempDir::new("spawn-running");
+        let sock = tmp.0.join("cm.sock");
+        let _listener = UnixListener::bind(&sock).unwrap();
+        let fake_ssh = write_script(
+            &tmp.0,
+            "fake-ssh",
+            "#!/bin/sh\n\
+             for a in \"$@\"; do\n\
+               if [ \"$a\" = \"check\" ]; then exit 0; fi\n\
+             done\n\
+             exit 99\n",
+        );
+
+        let ctx = make_context(&sock, fake_ssh.to_str().unwrap());
+        let outcome = spawn_master_interactive(&ctx).await.unwrap();
+        assert_eq!(outcome, SpawnOutcome::AlreadyRunning);
+    }
+
+    #[tokio::test]
+    async fn start_openssh_returns_master_down_when_socket_missing() {
+        let tmp = TempDir::new("missing-exec");
+        let sock = tmp.0.join("missing.sock");
+        let fake_ssh = write_script(&tmp.0, "fake-ssh", "#!/bin/sh\nexit 99\n");
+
+        let ctx = make_context(&sock, fake_ssh.to_str().unwrap());
+        let req = ExecRequest {
+            command: "hostname".into(),
+            cwd: None,
+            env: HashMap::new(),
+            pty: false,
+            login_shell: false,
+            timeout: Some(Duration::from_secs(5)),
+        };
+        let failure = exec(&ctx, req, |_, _| {}).await.unwrap_err();
+        assert!(
+            matches!(failure.error, AppError::MasterDown),
+            "expected MasterDown, got {:?}",
+            failure.error
+        );
+    }
+
+    #[tokio::test]
+    async fn start_openssh_blocks_direct_tcp_fallback_on_stale_socket() {
+        let tmp = TempDir::new("stale-exec");
+        let sock = tmp.0.join("cm.sock");
+        let listener = UnixListener::bind(&sock).unwrap();
+        drop(listener);
+
+        // Real OpenSSH against 127.0.0.1:1 with a stale ControlPath must fail
+        // via ProxyCommand=false ("Connection closed by UNKNOWN") instead of
+        // attempting a direct TCP connect ("Connection refused").
+        let ctx = make_context(&sock, "ssh");
+        let req = ExecRequest {
+            command: "hostname".into(),
+            cwd: None,
+            env: HashMap::new(),
+            pty: false,
+            login_shell: false,
+            timeout: Some(Duration::from_secs(5)),
+        };
+        let result = exec(&ctx, req, |_, _| {}).await.unwrap();
+        assert_eq!(result.exit_code, 255);
+        let stderr = String::from_utf8_lossy(
+            result
+                .streams
+                .get("stderr")
+                .map(Vec::as_slice)
+                .unwrap_or_default(),
+        );
+        assert!(
+            !stderr.contains("connect to host"),
+            "OpenSSH fell back to direct TCP connect:\n{stderr}"
+        );
+        assert!(
+            stderr.contains("UNKNOWN") || stderr.contains("Connection closed"),
+            "expected ProxyCommand=false closure, got:\n{stderr}"
+        );
     }
 }
